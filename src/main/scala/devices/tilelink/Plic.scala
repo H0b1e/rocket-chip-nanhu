@@ -68,15 +68,13 @@ object PLICConsts
 /* Secure interrupt extension register offsets (PLIC_S_IRQ spec).
  * Carved out of the unused TL window between the enable array and hartBase.
  * All registers are M-mode only by convention; software protection comes from PMP.
- * Capacity limits (<=1023 sources, <=64 contexts / 32 harts) bound the reserved
- * address ranges only: registers are instantiated per actual config (2-core
- * tapeout gets 2 world_state / 4 irq_track regs). Offsets are deliberately
+ * Capacity limits (<=1023 sources, <=64 contexts) bound the reserved address
+ * ranges only. Registers are instantiated for the actual context count. Offsets are deliberately
  * config-independent so one set of software constants covers all SoCs. */
 object PLICSecConsts
 {
   def secSrcBase     = 0x4000  // security attribute bitmap, 1 bit per source
   def secCtrlOffset  = 0x4100  // {lock, secure_routing_en}
-  def worldStateBase = 0x4200  // per hart, 8-byte stride, read-only live view
   def irqTrackBase   = 0x4600  // per context, 8-byte stride, up to 64 contexts
   def secStatusOffset= 0x4E00  // sticky error flags, W1C
 }
@@ -149,12 +147,6 @@ class TLPLIC(params: PLICParams, beatBytes: Int)(implicit p: Parameters) extends
     val (io_devices, edgesIn) = intnode.in.unzip
     val (io_harts, _) = intnode.out.unzip
 
-    // Per-hart live world state from the core-side mws CSR.
-    // Sampled through a synchronizer pair inside the fanin path; the value at
-    // 0x4200 is a read-only view of what routing actually uses.
-    val nRealHartsPorts = (nHarts + 1) / 2
-    val mws = IO(Input(Vec(nRealHartsPorts, Bool())))
-
     // Compact the interrupt vector the same way
     val interrupts = intnode.in.map { case (i, e) => i.take(e.source.num) }.flatten
     // This flattens the harts into an MSMSMSMSMS... or MMMMM.... sequence
@@ -207,16 +199,16 @@ class TLPLIC(params: PLICParams, beatBytes: Int)(implicit p: Parameters) extends
      *  - secSrc(i)   : security attribute of source i+1 (0=NS, 1=secure)
      *  - secCtrl     : {lock, secure_routing_en}; routing is legacy
      *                  pass-through until secure_routing_en is set
-     *  - mws         : per-hart live world-state input sampled directly from
-     *                  the core-side mws CSR. Routing authority
-     *                  lives in the core; the PLIC holds no writable mirror,
-     *                  so the world-switch sync window of the MMIO-mirror
-     *                  era cannot exist. 0x4200 remains as a read-only
-     *                  observability view of the sampled value.
      *  - irqTrack(c) : per-context in-service state {15:2 irq_id, 1 req_sec, 0 in_service}
      *  - secStatus   : sticky error flags for rejected completes
+     *
+     * When secure routing is enabled, contexts are grouped three per hart:
+     *   3h + 0: M proxy for secure sources while REE is active
+     *   3h + 1: REE S context for non-secure sources
+     *   3h + 2: TEE S context for secure sources
+     * The core selects which S-mode interrupt bank is visible according to its
+     * private mws CSR, so the external PLIC does not need a world-state input.
      * ------------------------------------------------------------------ */
-    val nRealHarts    = (nHarts + 1) / 2
     // sec_src is stored as fixed 8-bit chunks (mirrors the enables layout) so
     // every write path is a whole-chunk connect; the lock freezes all chunks
     require(nDevices % 8 == 0,
@@ -246,12 +238,6 @@ class TLPLIC(params: PLICParams, beatBytes: Int)(implicit p: Parameters) extends
       secCtrlNext := Cat(secCtrl(1) | secCtrlWrData(1),
                          Mux(secLocked, secCtrl(0), secCtrlWrData(0)))
     }
-    // world_state is no longer a writable mirror: routing samples the live
-    // core-side mws input through a two-stage synchronizer. Reset
-    // value follows the mws CSR, which resets to TEE (boot order OpenSBI ->
-    // TEE init -> REE init, so the machine comes up secure).
-    val worldState    = VecInit(Seq.tabulate(nRealHarts)(h =>
-      RegNext(RegNext(mws(h), true.B), true.B)))
     val irqTrack      = RegInit(VecInit(Seq.fill(nHarts)(0.U(32.W))))
     val secStatus     = RegInit(0.U(4.W))
     val secCompleteReject = WireDefault(false.B)
@@ -266,41 +252,24 @@ class TLPLIC(params: PLICParams, beatBytes: Int)(implicit p: Parameters) extends
       s"Must be: PLICConsts.enableBase(${nHarts})=${PLICConsts.enableBase(nHarts)} <= PLICSecConsts.secSrcBase=${PLICSecConsts.secSrcBase}")
     require (PLICSecConsts.irqTrackBase + 8 * nHarts <= PLICSecConsts.secStatusOffset,
       s"irq_track region must not overlap sec_status (nHarts=${nHarts} too large)")
-    require (PLICSecConsts.worldStateBase + 8 * nRealHarts <= PLICSecConsts.irqTrackBase,
-      s"world_state region must not overlap irq_track (nRealHarts=${nRealHarts} too large)")
-
     val maxDevs = Reg(Vec(nHarts, UInt(log2Ceil(nDevices+1).W)))
     val pendingUInt = Cat(pending.reverse)
     // Security attribute indexed by PLIC id; bit 0 (reserved id 0) reads 0.
     // Same shift as enableVec0: secSrc bit i is source i+1, so the id-indexed
     // form pads a zero at bit 0 (Cat puts its first argument in the high bits).
     val secSrcById = Cat(secSrc, 0.U(1.W))
-    // Hart-wide secure busy: any context (M=2h, S=2h+1) of hart h servicing a
-    // secure interrupt. The M-context mask uses it so that non-secure sources
-    // cannot even trap into M while TEE services a secure interrupt claimed
-    // directly on the S-context (hardware non-preemption, PLIC_S_IRQ §5).
-    val secBusyOfCtx = VecInit((0 until nHarts).map(c => irqTrack(c)(0) && irqTrack(c)(1)))
-    val secBusyHart  = VecInit(Seq.tabulate(nRealHarts) { h =>
-      val mBusy = secBusyOfCtx(2 * h)
-      val sBusy = if (2 * h + 1 < nHarts) secBusyOfCtx(2 * h + 1) else false.B
-      mBusy || sBusy
-    })
     if(nDevices > 0) {
       for (hart <- 0 until nHarts) {
         val fanin = Module(new PLICFanIn(nDevices, prioBits))
         fanin.io.prio := priority
-        // Route mask per PLIC_S_IRQ §5:
-        //   S-world ctx (odd):  to_S  = (sec_src == world_state)
-        //   M ctx (even):       to_M  = ~to_S & ~(sec_busy_hart & ~sec_src)
-        // When secure routing is disabled every source passes (legacy PLIC).
-        val hartIdx     = hart / 2
-        val isSecureCtx = (hart % 2) == 1
-        val toS = Mux(worldState(hartIdx), secSrc, ~secSrc)
-        // to_M = ~to_S & ~(sec_busy_hart & ~sec_src): while any context of
-        // this hart services a secure interrupt, non-secure sources are
-        // blocked at M (no M-mode trap until the matching complete)
-        val toM = ~toS & Mux(secBusyHart(hartIdx), secSrc, Fill(nDevices, 1.U(1.W)))
-        val ctxRoute = if (isSecureCtx) toS else toM
+        // Static context roles avoid exporting world state to the PLIC.
+        // A secure source is visible to both the M proxy and TEE bank; the
+        // core selects exactly one of them from its private mws CSR.
+        val ctxRoute = (hart % 3) match {
+          case 0 => secSrc  // M proxy
+          case 1 => ~secSrc // REE S
+          case _ => secSrc  // TEE S
+        }
         fanin.io.ip := enableVec(hart) & pendingUInt &
                        Mux(secEnable, ctxRoute, Fill(nDevices, 1.U(1.W)))
         maxDevs(hart) := fanin.io.dev
@@ -490,16 +459,6 @@ class TLPLIC(params: PLICParams, beatBytes: Int)(implicit p: Parameters) extends
         group = Some("security"),
         groupDesc = Some("Secure interrupt routing control.")))))
 
-    // world_state per hart: read-only live view of the sampled mws input
-    // The writable mirror and the ws_ack handshake are gone.
-    val worldStateRegFields = Seq.tabulate(nRealHarts) { h =>
-      PLICSecConsts.worldStateBase + 8 * h -> Seq(RegField.r(1,
-        RegReadFn { _ => (true.B, worldState(h)) },
-        RegFieldDesc(s"world_state_$h",
-          s"S-world of hart $h as sampled from the core-side mws CSR (0=REE, 1=TEE). Read-only.",
-          group = Some("security"))))
-    }
-
     // irq_track read-only debug/observability per context
     val irqTrackRegFields = Seq.tabulate(nHarts) { i =>
       PLICSecConsts.irqTrackBase + 8 * i -> Seq(RegField.r(32, irqTrack(i),
@@ -525,7 +484,7 @@ class TLPLIC(params: PLICParams, beatBytes: Int)(implicit p: Parameters) extends
         volatile = true))))
 
     node.regmap((priorityRegFields ++ pendingRegFields ++ enableRegFields ++ hartRegFields ++
-      Seq(secSrcRegField, secCtrlRegField) ++ worldStateRegFields ++
+      Seq(secSrcRegField, secCtrlRegField) ++
       irqTrackRegFields :+ secStatusRegField):_*)
 
     if (nDevices >= 2) {
