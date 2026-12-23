@@ -28,6 +28,14 @@ class GatewayPLICIO extends Bundle {
   val complete = Input(Bool())
 }
 
+// A gateway can be in flight before software has claimed its interrupt.
+// Only a nonzero CLAIM creates an owner, indexed by the source ID.
+private[tilelink] class PLICClaimOwner(nContexts: Int) extends Bundle {
+  val claimed = Bool()
+  val context = UInt((log2Ceil(nContexts) max 1).W)
+  val sec = Bool()
+}
+
 class LevelGateway extends Module {
   val io = IO(new Bundle {
     val interrupt = Input(Bool())
@@ -199,7 +207,8 @@ class TLPLIC(params: PLICParams, beatBytes: Int)(implicit p: Parameters) extends
      *  - secSrc(i)   : security attribute of source i+1 (0=NS, 1=secure)
      *  - secCtrl     : {lock, secure_routing_en}; routing is legacy
      *                  pass-through until secure_routing_en is set
-     *  - irqTrack(c) : per-context in-service state {15:2 irq_id, 1 req_sec, 0 in_service}
+     *  - irqOwner(id): outstanding claim's context and security attribute
+     *  - irqTrack(c) : read-only snapshot of the most recent nonzero claim
      *  - secStatus   : sticky error flags for rejected completes
      *
      * When secure routing is enabled, contexts are grouped three per hart:
@@ -238,6 +247,8 @@ class TLPLIC(params: PLICParams, beatBytes: Int)(implicit p: Parameters) extends
       secCtrlNext := Cat(secCtrl(1) | secCtrlWrData(1),
                          Mux(secLocked, secCtrl(0), secCtrlWrData(0)))
     }
+    val irqOwner = RegInit(VecInit(Seq.fill(nDevices + 1)(
+      0.U.asTypeOf(new PLICClaimOwner(nHarts)))))
     val irqTrack      = RegInit(VecInit(Seq.fill(nHarts)(0.U(32.W))))
     val secStatus     = RegInit(0.U(4.W))
     val secCompleteReject = WireDefault(false.B)
@@ -335,16 +346,6 @@ class TLPLIC(params: PLICParams, beatBytes: Int)(implicit p: Parameters) extends
     val claiming = Seq.tabulate(nHarts){i => Mux(claimer(i), maxDevs(i), 0.U)}.reduceLeft(_|_)
     val claimedDevs = VecInit(UIntToOH(claiming, nDevices+1).asBools)
 
-    // Latch per-context in-service state on claim (PLIC_S_IRQ §7).
-    // {15:2 irq_id, 1 req_sec, 0 in_service}; id 0 (nothing claimable) does not latch.
-    val trackIdBits = log2Ceil(nDevices + 1)
-    for (i <- 0 until nHarts) {
-      when (claimer(i) && maxDevs(i) =/= 0.U) {
-        irqTrack(i) := Cat(0.U((30 - trackIdBits).W), maxDevs(i),
-                           secSrcById(maxDevs(i)), 1.U(1.W))
-      }
-    }
-
     ((pending zip gateways) zip claimedDevs.tail) foreach { case ((p, g), c) =>
       g.ready := !p
       when (c || g.valid) { p := !c }
@@ -360,9 +361,38 @@ class TLPLIC(params: PLICParams, beatBytes: Int)(implicit p: Parameters) extends
     val completer = Wire(Vec(nHarts, Bool()))
     assert((completer.asUInt & (completer.asUInt - 1.U)) === 0.U) // One-Hot
     val completerDev = Wire(UInt(log2Up(nDevices + 1).W))
-    val completedDevs = Mux(completer.reduce(_ || _), UIntToOH(completerDev, nDevices+1), 0.U)
+    val completing = completer.asUInt.orR
+    val completedDevs = Mux(completing, UIntToOH(completerDev, nDevices+1), 0.U)
     (gateways zip completedDevs.asBools.tail) foreach { case (g, c) =>
        g.complete := c
+    }
+
+    // Use the same one-hot events as pending and the gateways. Track in both
+    // modes so toggling secEnable cannot resurrect a completed claim.
+    // Source 0 is reserved; its owner stays invalid.
+    val claimContext = if (nHarts == 1) 0.U else OHToUInt(claimer.asUInt)
+    for (id <- 1 to nDevices) {
+      when (claimedDevs(id)) {
+        irqOwner(id).claimed := true.B
+        irqOwner(id).context := claimContext
+        irqOwner(id).sec := secSrcById(id)
+      }.elsewhen (completedDevs(id)) {
+        irqOwner(id).claimed := false.B
+      }
+    }
+    val completeOwner = irqOwner(completerDev)
+
+    // Keep the MMIO snapshot independent of authorization. Completing an
+    // older source must not invalidate the most recent one, and completing
+    // the latest claim does not pop an older claim back into the snapshot.
+    val trackIdBits = log2Ceil(nDevices + 1)
+    for (i <- 0 until nHarts) {
+      when (claimer(i) && maxDevs(i) =/= 0.U) {
+        irqTrack(i) := Cat(0.U((30 - trackIdBits).W), maxDevs(i),
+                           secSrcById(maxDevs(i)), 1.U(1.W))
+      }.elsewhen (completing && irqTrack(i)(15, 2) === completerDev) {
+        irqTrack(i) := irqTrack(i) & ~1.U(32.W)
+      }
     }
 
     def thresholdRegDesc(i: Int) =
@@ -391,20 +421,16 @@ class TLPLIC(params: PLICParams, beatBytes: Int)(implicit p: Parameters) extends
             assert(Mux(valid, completerDev === data.extract(log2Ceil(nDevices+1)-1, 0), true.B),
                    "completerDev should be consistent for all harts")
             completerDev := data.extract(log2Ceil(nDevices+1)-1, 0)
-            // Complete check (PLIC_S_IRQ §7): data bit31 carries the NS/S flag
-            // supplied by the completer. The write is honored only when it
-            // matches the state latched at claim time (in_service, id, sec).
-            // Legacy (secure routing disabled) keeps the unfiltered behavior.
-            val completeReqSec = data(31)
-            val trackOk = irqTrack(i)(0) &&
-                          irqTrack(i)(15, 2) === completerDev &&
-                          irqTrack(i)(1) === completeReqSec
+            // Check the full ID below the security flag before accepting a
+            // secure completion. Truncated high bits must not alias an owner.
+            // Legacy mode retains its original enable-only acceptance rule.
+            val idOk = data(30, 0) =/= 0.U && data(30, 0) <= nDevices.U
+            val ownerOk = idOk && completeOwner.claimed &&
+                          completeOwner.context === i.U &&
+                          completeOwner.sec === data(31)
             val completeAccept = valid && enableVec0(i)(completerDev) &&
-                                 (!secEnable || trackOk)
+                                 (!secEnable || ownerOk)
             completer(i) := completeAccept
-            when (completeAccept) {
-              irqTrack(i) := irqTrack(i) & ~1.U(32.W) // clear in_service
-            }
             when (valid && !completeAccept && secEnable) {
               secCompleteReject := true.B // empty / replay / id or flag mismatch
             }
@@ -463,7 +489,8 @@ class TLPLIC(params: PLICParams, beatBytes: Int)(implicit p: Parameters) extends
     val irqTrackRegFields = Seq.tabulate(nHarts) { i =>
       PLICSecConsts.irqTrackBase + 8 * i -> Seq(RegField.r(32, irqTrack(i),
         RegFieldDesc(s"irq_track_$i",
-          s"In-service tracking of context $i: {15:2 irq_id, 1 req_sec, 0 in_service}.",
+          s"Last nonzero claim of context $i: {15:2 irq_id, 1 req_sec, 0 still outstanding}. " +
+          "Older nested claims are not shown.",
           group = Some("security"),
           volatile = true)))
     }
