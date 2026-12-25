@@ -85,7 +85,6 @@ object PLICSecConsts
   def secSrcBase     = 0x4000  // security attribute bitmap, 1 bit per source
   def secCtrlOffset  = 0x4100  // {lock, secure_routing_en}
   def disablePendingBase = 0x4200 // RO bitmap by source ID; bit 0 reserved
-  def irqTrackBase   = 0x4600  // per context, 8-byte stride, up to 64 contexts
   def secStatusOffset= 0x4E00  // sticky error flags, W1C
 }
 
@@ -213,7 +212,6 @@ class TLPLIC(params: PLICParams, beatBytes: Int)(implicit p: Parameters) extends
      *  - secCtrl     : {lock, secure_routing_en}; routing is legacy
      *                  pass-through until secure_routing_en is set
      *  - irqOwner(id): claim context, security attribute and deferred disable
-     *  - irqTrack(c) : read-only snapshot of the most recent nonzero claim
      *  - secStatus   : sticky error flags for rejected completes
      *
      * When secure routing is enabled, contexts are grouped three per hart:
@@ -262,7 +260,6 @@ class TLPLIC(params: PLICParams, beatBytes: Int)(implicit p: Parameters) extends
     val enableVec0 = VecInit(Seq.tabulate(nHarts) { i =>
       Cat(requestedEnable(i), 0.U(1.W)) | heldEnable0(i)
     })
-    val irqTrack      = RegInit(VecInit(Seq.fill(nHarts)(0.U(32.W))))
     val secStatus     = RegInit(0.U(4.W))
     val secCompleteReject = WireDefault(false.B)
     // sticky bit0 latches rejected completes (whole-word form: Chisel 6 forbids
@@ -270,18 +267,10 @@ class TLPLIC(params: PLICParams, beatBytes: Int)(implicit p: Parameters) extends
     val secStatusNext = WireDefault(Cat(secStatus(3, 1), secStatus(0) | secCompleteReject))
     secStatus := secStatusNext
 
-    require (log2Ceil(nDevices + 1) <= 14,
-      s"Must be: log2Ceil(nDevices+1)=${log2Ceil(nDevices + 1)} <= 14 (irqTrack irq_id field)")
     require (PLICConsts.enableBase(nHarts) <= PLICSecConsts.secSrcBase,
       s"Must be: PLICConsts.enableBase(${nHarts})=${PLICConsts.enableBase(nHarts)} <= PLICSecConsts.secSrcBase=${PLICSecConsts.secSrcBase}")
-    require (PLICSecConsts.irqTrackBase + 8 * nHarts <= PLICSecConsts.secStatusOffset,
-      s"irq_track region must not overlap sec_status (nHarts=${nHarts} too large)")
     val maxDevs = Reg(Vec(nHarts, UInt(log2Ceil(nDevices+1).W)))
     val pendingUInt = Cat(pending.reverse)
-    // Security attribute indexed by PLIC id; bit 0 (reserved id 0) reads 0.
-    // Same shift as enableVec0: secSrc bit i is source i+1, so the id-indexed
-    // form pads a zero at bit 0 (Cat puts its first argument in the high bits).
-    val secSrcById = Cat(secSrc, 0.U(1.W))
     if(nDevices > 0) {
       for (hart <- 0 until nHarts) {
         val fanin = Module(new PLICFanIn(nDevices, prioBits))
@@ -410,7 +399,7 @@ class TLPLIC(params: PLICParams, beatBytes: Int)(implicit p: Parameters) extends
       when (claimedDevs(id)) {
         owner.claimed := true.B
         owner.context := claimContext
-        owner.sec := secSrcById(id)
+        owner.sec := secSrc(id - 1) // Source IDs start at 1; secSrc starts at bit 0.
         owner.disablePending := false.B
       }.elsewhen (completedDevs(id)) {
         owner.claimed := false.B
@@ -421,19 +410,6 @@ class TLPLIC(params: PLICParams, beatBytes: Int)(implicit p: Parameters) extends
     }
     val completeOwner = irqOwner(Mux(completerDev <= nDevices.U, completerDev, 0.U))
     val checkOwner = secEnable || completeOwner.disablePending
-
-    // Keep the MMIO snapshot independent of authorization. Completing an
-    // older source must not invalidate the most recent one, and completing
-    // the latest claim does not pop an older claim back into the snapshot.
-    val trackIdBits = log2Ceil(nDevices + 1)
-    for (i <- 0 until nHarts) {
-      when (claimer(i) && maxDevs(i) =/= 0.U) {
-        irqTrack(i) := Cat(0.U((30 - trackIdBits).W), maxDevs(i),
-                           secSrcById(maxDevs(i)), 1.U(1.W))
-      }.elsewhen (completing && irqTrack(i)(15, 2) === completerDev) {
-        irqTrack(i) := irqTrack(i) & ~1.U(32.W)
-      }
-    }
 
     def thresholdRegDesc(i: Int) =
       RegFieldDesc(
@@ -535,16 +511,6 @@ class TLPLIC(params: PLICParams, beatBytes: Int)(implicit p: Parameters) extends
           volatile = true))
       })
 
-    // irq_track read-only debug/observability per context
-    val irqTrackRegFields = Seq.tabulate(nHarts) { i =>
-      PLICSecConsts.irqTrackBase + 8 * i -> Seq(RegField.r(32, irqTrack(i),
-        RegFieldDesc(s"irq_track_$i",
-          s"Last nonzero claim of context $i: {15:2 irq_id, 1 req_sec, 0 still outstanding}. " +
-          "Older nested claims are not shown.",
-          group = Some("security"),
-          volatile = true)))
-    }
-
     // sec_status: sticky error flags, write-1-to-clear.
     // Reads the register (not secStatusNext) to avoid a combinational loop
     // through the regmapper write path; a reject coincident with the W1C
@@ -561,8 +527,7 @@ class TLPLIC(params: PLICParams, beatBytes: Int)(implicit p: Parameters) extends
         volatile = true))))
 
     node.regmap((priorityRegFields ++ pendingRegFields ++ enableRegFields ++ hartRegFields ++
-      Seq(secSrcRegField, secCtrlRegField, disablePendingFields) ++
-      irqTrackRegFields :+ secStatusRegField):_*)
+      Seq(secSrcRegField, secCtrlRegField, disablePendingFields, secStatusRegField)):_*)
 
     if (nDevices >= 2) {
       val claimed = claimer(0) && maxDevs(0) > 0.U

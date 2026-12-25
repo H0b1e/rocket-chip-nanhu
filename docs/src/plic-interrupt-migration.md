@@ -24,7 +24,13 @@ enables: a read taken before retirement can be stale if written back after it.
 | Offset | Access | Meaning |
 | --- | --- | --- |
 | `0x4200 + 4 * (id / 32)` | RO | `disable_pending`, bit `id % 32`. One means the source's owner requested a clear and still owes a COMPLETE. Bit 0 of the first word is reserved. |
-| `0x4600 + 8 * context` | RO | `irq_track` shows the last nonzero claim only. Do not use it to enumerate outstanding sources. |
+| `0x4E00` | W1C | `sec_status[0]` records a rejected completion when ownership checks apply. |
+
+The former per-context claim snapshot at `0x4600 + 8 * context` is removed.
+These offsets are reserved and read as zero. Save each nonzero CLAIM ID
+and its corresponding security flag in the interrupt handler's own frame.
+Write the ID in bits 30:0 and the claim-time security flag in bit 31 of
+COMPLETE. Do not infer the flag from a later, potentially changed configuration.
 
 For IRQ 10, after context 0 claims it, clear IE[10] in context 0 and set it
 in another eligible context. Bit 10 at 0x4200 is set if the clear is deferred.
