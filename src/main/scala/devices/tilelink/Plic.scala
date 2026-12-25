@@ -33,7 +33,6 @@ class GatewayPLICIO extends Bundle {
 private[tilelink] class PLICClaimOwner(nContexts: Int) extends Bundle {
   val claimed = Bool()
   val context = UInt((log2Ceil(nContexts) max 1).W)
-  val disablePending = Bool()
 }
 
 class LevelGateway extends Module {
@@ -83,7 +82,6 @@ object PLICSecConsts
 {
   def secSrcBase     = 0x4000  // security attribute bitmap, 1 bit per source
   def secCtrlOffset  = 0x4100  // {lock, secure_routing_en}
-  def disablePendingBase = 0x4200 // RO bitmap by source ID; bit 0 reserved
   def secStatusOffset= 0x4E00  // sticky error flags, W1C
 }
 
@@ -199,18 +197,15 @@ class TLPLIC(params: PLICParams, beatBytes: Int)(implicit p: Parameters) extends
                       Seq.fill(fullEnables) { RegInit(0.U(8.W)) }) ++
                      (if (tailEnable > 0) Some(RegInit(0.U(tailEnable.W))) else None)
     val enables = Seq.fill(nHarts) { enableRegs }
-    // The stored request controls future distribution. A deferred disable
-    // keeps only the old owner's completion permission and IE readback high.
-    val requestedEnable = VecInit(enables.map(x => Cat(x.reverse)))
-    val enableWrites = enables.map(_.map(x => WireDefault(x)))
-    val nextEnable = VecInit(enableWrites.map(x => Cat(x.reverse)))
+    val enableVec = VecInit(enables.map(x => Cat(x.reverse)))
+    val enableVec0 = VecInit(enableVec.map(x => Cat(x, 0.U(1.W))))
 
     /* ------------------------------------------------------------------ *
      * Secure interrupt extension (PLIC_S_IRQ spec):
      *  - secSrc(i)   : security attribute of source i+1 (0=NS, 1=secure)
      *  - secCtrl     : {lock, secure_routing_en}; routing is legacy
      *                  pass-through until secure_routing_en is set
-     *  - irqOwner(id): claim validity, context and deferred disable
+     *  - irqOwner(id): claim validity and owning context
      *  - secStatus   : sticky error flags for rejected completes
      *
      * When secure routing is enabled, contexts are grouped three per hart:
@@ -239,26 +234,11 @@ class TLPLIC(params: PLICParams, beatBytes: Int)(implicit p: Parameters) extends
     val secCtrl       = RegInit(0.U(2.W))
     val secEnable     = secCtrl(0)  // 1: security routing active, 0: legacy pass-through
     val secLocked     = secCtrl(1)  // 1: security config frozen until reset (W1T)
-    val secCtrlNext   = WireDefault(secCtrl)
-    secCtrl := secCtrlNext
-    // decoupled write port filled by the sec_ctrl register field below
-    val secCtrlWrValid = WireDefault(false.B)
-    val secCtrlWrData  = WireDefault(0.U(2.W))
-    when (secCtrlWrValid) {
-      // bit1 (lock) is W1T sticky; bit0 (routing enable) is writable until locked
-      secCtrlNext := Cat(secCtrl(1) | secCtrlWrData(1),
-                         Mux(secLocked, secCtrl(0), secCtrlWrData(0)))
-    }
     val irqOwner = RegInit(VecInit(Seq.fill(nDevices + 1)(
       0.U.asTypeOf(new PLICClaimOwner(nHarts)))))
-    // Keep the hold local to the claiming context. Never expose it to the
-    // priority encoder. The bit disappears on the same edge as retirement.
-    val heldEnable0 = VecInit(Seq.tabulate(nHarts) { i =>
-      VecInit(irqOwner.map(o => o.disablePending && o.context === i.U)).asUInt
-    })
-    val enableVec0 = VecInit(Seq.tabulate(nHarts) { i =>
-      Cat(requestedEnable(i), 0.U(1.W)) | heldEnable0(i)
-    })
+    // Keep the completion policy stable until every claimed source retires.
+    // CLAIM, COMPLETE and SEC_CTRL writes are serialized by the register node.
+    val hasClaims = VecInit(irqOwner.map(_.claimed)).asUInt.orR
     val secStatus     = RegInit(0.U(4.W))
     val secCompleteReject = WireDefault(false.B)
     // sticky bit0 latches rejected completes (whole-word form: Chisel 6 forbids
@@ -282,7 +262,7 @@ class TLPLIC(params: PLICParams, beatBytes: Int)(implicit p: Parameters) extends
           case 1 => ~secSrc // REE S
           case _ => secSrc  // TEE S
         }
-        fanin.io.ip := requestedEnable(hart) & pendingUInt &
+        fanin.io.ip := enableVec(hart) & pendingUInt &
                        Mux(secEnable, ctxRoute, Fill(nDevices, 1.U(1.W)))
         maxDevs(hart) := fanin.io.dev
         harts(hart) := ShiftRegister(RegNext(fanin.io.max) > threshold(hart), params.intStages)
@@ -315,7 +295,7 @@ class TLPLIC(params: PLICParams, beatBytes: Int)(implicit p: Parameters) extends
       val high = low + wide - 1
       RegFieldDesc(
         name      = s"enables_${j}",
-        desc      = s"Sources ${low}-${high}. A deferred clear reads as enabled until COMPLETE; writes to that bit are ignored while pending.",
+        desc      = s"Sources ${low}-${high}. IE controls delivery; clearing it does not revoke a secure claim.",
         group     = Some(s"enables_${i}"),
         groupDesc = Some(s"Enable bits for each interrupt source for target $i. 1 bit for each interrupt source."))
     }
@@ -334,18 +314,7 @@ class TLPLIC(params: PLICParams, beatBytes: Int)(implicit p: Parameters) extends
       (RegField(1) +: pending.zipWithIndex.map { case (b, i) => RegField.r(1, b, pendingRegDesc(i+1))}))
     val enableRegFields = enables.zipWithIndex.map { case (e, i) =>
       PLICConsts.enableBase(i) -> (RegField(1) +: e.zipWithIndex.filter(_._1.getWidth > 0).map { case (x, j) =>
-        val lo = if (j == 0) 1 else j * 8
-        val hi = lo + x.getWidth - 1
-        val write = enableWrites(i)(j)
-        // A read-modify-write of a neighbour must not cancel a pending
-        // disable. Re-enable the source only after completion.
-        x := write & ~heldEnable0(i)(hi, lo)
-        RegField(x.getWidth, enableVec0(i)(hi, lo),
-          RegWriteFn { (valid, data) =>
-            when (valid) { write := data }
-            true.B
-          },
-          enableRegDesc(i, j, x.getWidth))
+        RegField(x.getWidth, x, enableRegDesc(i, j, x.getWidth))
       })
     }
 
@@ -372,9 +341,8 @@ class TLPLIC(params: PLICParams, beatBytes: Int)(implicit p: Parameters) extends
       when (c || g.valid) { p := !c }
     }
 
-    // When a hart writes a claim/complete register, then
-    // the written device is completed only if its effective IE and
-    // applicable ownership checks permit it.
+    // Secure completion checks ownership independently of current IE.
+    // Legacy completion retains the original per-context IE check.
     // This code exploits the fact that, practically, only one claim/complete register
     // can be written at a time. We check for this because if the address map
     // were to change, it may no longer be true.
@@ -389,28 +357,16 @@ class TLPLIC(params: PLICParams, beatBytes: Int)(implicit p: Parameters) extends
     }
 
     // Use the same one-hot events as pending and the gateways. Track in both
-    // modes so toggling secEnable cannot resurrect a completed claim.
+    // modes so a mode change cannot reinterpret an outstanding claim.
     // Source 0 is reserved; its owner stays invalid.
     val claimContext = if (nHarts == 1) 0.U else OHToUInt(claimer.asUInt)
-    // A valid owner with a falling IE request retains one completion.
-    // The register node serializes CLAIM, IE writes and COMPLETE. Accepted
-    // completion wins over deferral; rejected writes cannot retire a hold.
-    val fallingIE = Seq.tabulate(nHarts) { i =>
-      requestedEnable(i) & ~nextEnable(i)
-    }
     for (id <- 1 to nDevices) {
       val owner = irqOwner(id)
-      val disableByContext = VecInit(fallingIE.map(_(id - 1)))
-      val ownerDisable = if (nHarts == 1) disableByContext(0) else disableByContext(owner.context)
       when (claimedDevs(id)) {
         owner.claimed := true.B
         owner.context := claimContext
-        owner.disablePending := false.B
       }.elsewhen (completedDevs(id)) {
         owner.claimed := false.B
-        owner.disablePending := false.B
-      }.elsewhen (secEnable && owner.claimed && ownerDisable) {
-        owner.disablePending := true.B
       }
     }
     // ID 0 is reserved. Pad at the LSB so ID 1 selects secSrc(0).
@@ -418,7 +374,6 @@ class TLPLIC(params: PLICParams, beatBytes: Int)(implicit p: Parameters) extends
     val completeOwner = irqOwner(lookupId)
     val secSrcById = Cat(secSrc, 0.U(1.W))
     val completeSec = secSrcById(lookupId)
-    val checkOwner = secEnable || completeOwner.disablePending
 
     def thresholdRegDesc(i: Int) =
       RegFieldDesc(
@@ -448,16 +403,13 @@ class TLPLIC(params: PLICParams, beatBytes: Int)(implicit p: Parameters) extends
             completerDev := data.extract(log2Ceil(nDevices+1)-1, 0)
             // Check the full ID below the security flag before accepting a
             // secure completion. Truncated high bits must not alias an owner.
-            // Legacy claims use enable-only acceptance. An already deferred
-            // secure disable must still be retired by its original owner.
             val idOk = data(30, 0) =/= 0.U && data(30, 0) <= nDevices.U
             val ownerOk = idOk && completeOwner.claimed &&
                           completeOwner.context === i.U &&
                           completeSec === data(31)
-            val completeAccept = valid && enableVec0(i)(completerDev) &&
-                                 (!checkOwner || ownerOk)
+            val completeAccept = valid && Mux(secEnable, ownerOk, enableVec0(i)(completerDev))
             completer(i) := completeAccept
-            when (valid && !completeAccept && checkOwner) {
+            when (valid && secEnable && !ownerOk) {
               secCompleteReject := true.B // empty / replay / id or flag mismatch
             }
             true.B
@@ -496,29 +448,20 @@ class TLPLIC(params: PLICParams, beatBytes: Int)(implicit p: Parameters) extends
     val secSrcRegField = PLICSecConsts.secSrcBase ->
       (RegField(1) +: (0 until secSrcChunks.length).map(secSrcField))
 
-    // sec_ctrl: routing enable is lockable, lock itself is W1T sticky
+    // Reject a mode-changing write as a unit, including its lock bit.
+    // Locking the current mode remains legal with claims in service.
     val secCtrlRegField = PLICSecConsts.secCtrlOffset -> Seq(RegField(2,
       RegReadFn { _ => (true.B, secCtrl) },
       RegWriteFn { (valid, data) =>
-        when (valid) {
-          secCtrlWrValid := true.B
-          secCtrlWrData  := data(1, 0)
+        when (valid && !secLocked && (!hasClaims || data(0) === secEnable)) {
+          secCtrl := data(1, 0)
         }
         true.B
       },
       Some(RegFieldDesc("sec_ctrl",
-        "bit0: enable security routing (0=legacy pass-through). bit1: lock security config (W1T).",
+        "bit0: secure routing. bit1: lock until reset. Mode-changing writes are ignored while claims are outstanding.",
         group = Some("security"),
         groupDesc = Some("Secure interrupt routing control.")))))
-
-    // Same ID-to-bit numbering as the standard pending bitmap.
-    val disablePendingFields = PLICSecConsts.disablePendingBase ->
-      (RegField(1) +: irqOwner.tail.zipWithIndex.map { case (owner, index) =>
-        RegField.r(1, owner.disablePending, RegFieldDesc(
-          s"disable_pending_${index + 1}",
-          s"Source ${index + 1}: owner IE clear deferred until accepted COMPLETE.",
-          volatile = true))
-      })
 
     // sec_status: sticky error flags, write-1-to-clear.
     // Reads the register (not secStatusNext) to avoid a combinational loop
@@ -536,7 +479,7 @@ class TLPLIC(params: PLICParams, beatBytes: Int)(implicit p: Parameters) extends
         volatile = true))))
 
     node.regmap((priorityRegFields ++ pendingRegFields ++ enableRegFields ++ hartRegFields ++
-      Seq(secSrcRegField, secCtrlRegField, disablePendingFields, secStatusRegField)):_*)
+      Seq(secSrcRegField, secCtrlRegField, secStatusRegField)):_*)
 
     if (nDevices >= 2) {
       val claimed = claimer(0) && maxDevs(0) > 0.U
