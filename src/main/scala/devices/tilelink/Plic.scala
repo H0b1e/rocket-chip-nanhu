@@ -33,7 +33,6 @@ class GatewayPLICIO extends Bundle {
 private[tilelink] class PLICClaimOwner(nContexts: Int) extends Bundle {
   val claimed = Bool()
   val context = UInt((log2Ceil(nContexts) max 1).W)
-  val sec = Bool()
   val disablePending = Bool()
 }
 
@@ -211,7 +210,7 @@ class TLPLIC(params: PLICParams, beatBytes: Int)(implicit p: Parameters) extends
      *  - secSrc(i)   : security attribute of source i+1 (0=NS, 1=secure)
      *  - secCtrl     : {lock, secure_routing_en}; routing is legacy
      *                  pass-through until secure_routing_en is set
-     *  - irqOwner(id): claim context, security attribute and deferred disable
+     *  - irqOwner(id): claim validity, context and deferred disable
      *  - secStatus   : sticky error flags for rejected completes
      *
      * When secure routing is enabled, contexts are grouped three per hart:
@@ -361,6 +360,13 @@ class TLPLIC(params: PLICParams, beatBytes: Int)(implicit p: Parameters) extends
     val claiming = Seq.tabulate(nHarts){i => Mux(claimer(i), maxDevs(i), 0.U)}.reduceLeft(_|_)
     val claimedDevs = VecInit(UIntToOH(claiming, nDevices+1).asBools)
 
+    // CLAIM and configuration writes are serialized. Freeze source attributes
+    // on the first nonzero claim in either mode, even if software omitted LOCK.
+    // Do not implicitly lock the routing mode on a Legacy claim.
+    val claimSeen = RegInit(false.B)
+    when (claiming.orR) { claimSeen := true.B }
+    val secSrcFrozen = secLocked || claimSeen
+
     ((pending zip gateways) zip claimedDevs.tail) foreach { case ((p, g), c) =>
       g.ready := !p
       when (c || g.valid) { p := !c }
@@ -399,7 +405,6 @@ class TLPLIC(params: PLICParams, beatBytes: Int)(implicit p: Parameters) extends
       when (claimedDevs(id)) {
         owner.claimed := true.B
         owner.context := claimContext
-        owner.sec := secSrc(id - 1) // Source IDs start at 1; secSrc starts at bit 0.
         owner.disablePending := false.B
       }.elsewhen (completedDevs(id)) {
         owner.claimed := false.B
@@ -408,7 +413,11 @@ class TLPLIC(params: PLICParams, beatBytes: Int)(implicit p: Parameters) extends
         owner.disablePending := true.B
       }
     }
-    val completeOwner = irqOwner(Mux(completerDev <= nDevices.U, completerDev, 0.U))
+    // ID 0 is reserved. Pad at the LSB so ID 1 selects secSrc(0).
+    val lookupId = Mux(completerDev <= nDevices.U, completerDev, 0.U)
+    val completeOwner = irqOwner(lookupId)
+    val secSrcById = Cat(secSrc, 0.U(1.W))
+    val completeSec = secSrcById(lookupId)
     val checkOwner = secEnable || completeOwner.disablePending
 
     def thresholdRegDesc(i: Int) =
@@ -444,7 +453,7 @@ class TLPLIC(params: PLICParams, beatBytes: Int)(implicit p: Parameters) extends
             val idOk = data(30, 0) =/= 0.U && data(30, 0) <= nDevices.U
             val ownerOk = idOk && completeOwner.claimed &&
                           completeOwner.context === i.U &&
-                          completeOwner.sec === data(31)
+                          completeSec === data(31)
             val completeAccept = valid && enableVec0(i)(completerDev) &&
                                  (!checkOwner || ownerOk)
             completer(i) := completeAccept
@@ -454,8 +463,8 @@ class TLPLIC(params: PLICParams, beatBytes: Int)(implicit p: Parameters) extends
             true.B
           },
           Some(RegFieldDesc(s"claim_complete_$i",
-            s"Claim/Complete register for Target $i. Reading this register returns the claimed interrupt number and makes it no longer pending." +
-            s"Writing the interrupt number back completes the interrupt.",
+            s"Claim/Complete register for Target $i. Reading this register returns the claimed interrupt number and makes it no longer pending. " +
+            s"Write the ID in bits 30:0 and the source security flag in bit 31 for secure completion.",
             reset = None,
             wrType = Some(RegFieldWrType.MODIFY),
             rdAction = Some(RegFieldRdAction.MODIFY),
@@ -466,7 +475,7 @@ class TLPLIC(params: PLICParams, beatBytes: Int)(implicit p: Parameters) extends
 
     /* ------------------ Security extension fields (PLIC_S_IRQ) ------------------ */
 
-    // sec_src bitmap, one field per chunk; writes ignored once locked.
+    // sec_src bitmap, one field per chunk; writes ignored once frozen.
     // Chunk b holds secSrc bits [lo, lo+w) <-> sources lo+1 .. lo+w.
     def secSrcField(b: Int): RegField = {
       val lo = secSrcChunks.take(b).map(_.getWidth).sum
@@ -474,11 +483,11 @@ class TLPLIC(params: PLICParams, beatBytes: Int)(implicit p: Parameters) extends
       RegField(w,
         RegReadFn { _ => (true.B, secSrcChunks(b)) },
         RegWriteFn { (valid, data) =>
-          when (valid && !secLocked) { secSrcChunksNext(b) := data }
+          when (valid && !secSrcFrozen) { secSrcChunksNext(b) := data }
           true.B
         },
         Some(RegFieldDesc(s"sec_src_$b",
-          s"Security attribute of interrupt sources ${lo+1}-${lo+w}. 1=secure, 0=non-secure. Read-only after lock.",
+          s"Security attribute of interrupt sources ${lo+1}-${lo+w}. 1=secure, 0=non-secure. Read-only after lock or first nonzero CLAIM.",
           group = Some("sec_src"),
           groupDesc = Some("Security attribute per interrupt source."))))
     }
