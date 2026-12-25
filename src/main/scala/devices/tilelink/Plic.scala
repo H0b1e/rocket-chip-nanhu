@@ -28,6 +28,13 @@ class GatewayPLICIO extends Bundle {
   val complete = Input(Bool())
 }
 
+// A gateway can be in flight before software has claimed its interrupt.
+// Only a nonzero CLAIM creates an owner, indexed by the source ID.
+private[tilelink] class PLICClaimOwner(nContexts: Int) extends Bundle {
+  val claimed = Bool()
+  val context = UInt((log2Ceil(nContexts) max 1).W)
+}
+
 class LevelGateway extends Module {
   val io = IO(new Bundle {
     val interrupt = Input(Bool())
@@ -75,7 +82,6 @@ object PLICSecConsts
 {
   def secSrcBase     = 0x4000  // security attribute bitmap, 1 bit per source
   def secCtrlOffset  = 0x4100  // {lock, secure_routing_en}
-  def irqTrackBase   = 0x4600  // per context, 8-byte stride, up to 64 contexts
   def secStatusOffset= 0x4E00  // sticky error flags, W1C
 }
 
@@ -199,7 +205,7 @@ class TLPLIC(params: PLICParams, beatBytes: Int)(implicit p: Parameters) extends
      *  - secSrc(i)   : security attribute of source i+1 (0=NS, 1=secure)
      *  - secCtrl     : {lock, secure_routing_en}; routing is legacy
      *                  pass-through until secure_routing_en is set
-     *  - irqTrack(c) : per-context in-service state {15:2 irq_id, 1 req_sec, 0 in_service}
+     *  - irqOwner(id): claim validity and owning context
      *  - secStatus   : sticky error flags for rejected completes
      *
      * When secure routing is enabled, contexts are grouped three per hart:
@@ -228,17 +234,11 @@ class TLPLIC(params: PLICParams, beatBytes: Int)(implicit p: Parameters) extends
     val secCtrl       = RegInit(0.U(2.W))
     val secEnable     = secCtrl(0)  // 1: security routing active, 0: legacy pass-through
     val secLocked     = secCtrl(1)  // 1: security config frozen until reset (W1T)
-    val secCtrlNext   = WireDefault(secCtrl)
-    secCtrl := secCtrlNext
-    // decoupled write port filled by the sec_ctrl register field below
-    val secCtrlWrValid = WireDefault(false.B)
-    val secCtrlWrData  = WireDefault(0.U(2.W))
-    when (secCtrlWrValid) {
-      // bit1 (lock) is W1T sticky; bit0 (routing enable) is writable until locked
-      secCtrlNext := Cat(secCtrl(1) | secCtrlWrData(1),
-                         Mux(secLocked, secCtrl(0), secCtrlWrData(0)))
-    }
-    val irqTrack      = RegInit(VecInit(Seq.fill(nHarts)(0.U(32.W))))
+    val irqOwner = RegInit(VecInit(Seq.fill(nDevices + 1)(
+      0.U.asTypeOf(new PLICClaimOwner(nHarts)))))
+    // Keep the completion policy stable until every claimed source retires.
+    // CLAIM, COMPLETE and SEC_CTRL writes are serialized by the register node.
+    val hasClaims = VecInit(irqOwner.map(_.claimed)).asUInt.orR
     val secStatus     = RegInit(0.U(4.W))
     val secCompleteReject = WireDefault(false.B)
     // sticky bit0 latches rejected completes (whole-word form: Chisel 6 forbids
@@ -246,18 +246,10 @@ class TLPLIC(params: PLICParams, beatBytes: Int)(implicit p: Parameters) extends
     val secStatusNext = WireDefault(Cat(secStatus(3, 1), secStatus(0) | secCompleteReject))
     secStatus := secStatusNext
 
-    require (log2Ceil(nDevices + 1) <= 14,
-      s"Must be: log2Ceil(nDevices+1)=${log2Ceil(nDevices + 1)} <= 14 (irqTrack irq_id field)")
     require (PLICConsts.enableBase(nHarts) <= PLICSecConsts.secSrcBase,
       s"Must be: PLICConsts.enableBase(${nHarts})=${PLICConsts.enableBase(nHarts)} <= PLICSecConsts.secSrcBase=${PLICSecConsts.secSrcBase}")
-    require (PLICSecConsts.irqTrackBase + 8 * nHarts <= PLICSecConsts.secStatusOffset,
-      s"irq_track region must not overlap sec_status (nHarts=${nHarts} too large)")
     val maxDevs = Reg(Vec(nHarts, UInt(log2Ceil(nDevices+1).W)))
     val pendingUInt = Cat(pending.reverse)
-    // Security attribute indexed by PLIC id; bit 0 (reserved id 0) reads 0.
-    // Same shift as enableVec0: secSrc bit i is source i+1, so the id-indexed
-    // form pads a zero at bit 0 (Cat puts its first argument in the high bits).
-    val secSrcById = Cat(secSrc, 0.U(1.W))
     if(nDevices > 0) {
       for (hart <- 0 until nHarts) {
         val fanin = Module(new PLICFanIn(nDevices, prioBits))
@@ -303,7 +295,7 @@ class TLPLIC(params: PLICParams, beatBytes: Int)(implicit p: Parameters) extends
       val high = low + wide - 1
       RegFieldDesc(
         name      = s"enables_${j}",
-        desc      = s"Targets ${low}-${high}. Set bits to 1 if interrupt should be enabled.",
+        desc      = s"Sources ${low}-${high}. IE controls delivery; clearing it does not revoke a secure claim.",
         group     = Some(s"enables_${i}"),
         groupDesc = Some(s"Enable bits for each interrupt source for target $i. 1 bit for each interrupt source."))
     }
@@ -321,8 +313,10 @@ class TLPLIC(params: PLICParams, beatBytes: Int)(implicit p: Parameters) extends
     val pendingRegFields = Seq(PLICConsts.pendingBase ->
       (RegField(1) +: pending.zipWithIndex.map { case (b, i) => RegField.r(1, b, pendingRegDesc(i+1))}))
     val enableRegFields = enables.zipWithIndex.map { case (e, i) =>
-      PLICConsts.enableBase(i) -> (RegField(1) +: e.zipWithIndex.map { case (x, j) =>
-        RegField(x.getWidth, x, enableRegDesc(i, j, x.getWidth)) }) }
+      PLICConsts.enableBase(i) -> (RegField(1) +: e.zipWithIndex.filter(_._1.getWidth > 0).map { case (x, j) =>
+        RegField(x.getWidth, x, enableRegDesc(i, j, x.getWidth))
+      })
+    }
 
     // When a hart reads a claim/complete register, then the
     // device which is currently its highest priority is no longer pending.
@@ -335,24 +329,20 @@ class TLPLIC(params: PLICParams, beatBytes: Int)(implicit p: Parameters) extends
     val claiming = Seq.tabulate(nHarts){i => Mux(claimer(i), maxDevs(i), 0.U)}.reduceLeft(_|_)
     val claimedDevs = VecInit(UIntToOH(claiming, nDevices+1).asBools)
 
-    // Latch per-context in-service state on claim (PLIC_S_IRQ §7).
-    // {15:2 irq_id, 1 req_sec, 0 in_service}; id 0 (nothing claimable) does not latch.
-    val trackIdBits = log2Ceil(nDevices + 1)
-    for (i <- 0 until nHarts) {
-      when (claimer(i) && maxDevs(i) =/= 0.U) {
-        irqTrack(i) := Cat(0.U((30 - trackIdBits).W), maxDevs(i),
-                           secSrcById(maxDevs(i)), 1.U(1.W))
-      }
-    }
+    // CLAIM and configuration writes are serialized. Freeze source attributes
+    // on the first nonzero claim in either mode, even if software omitted LOCK.
+    // Do not implicitly lock the routing mode on a Legacy claim.
+    val claimSeen = RegInit(false.B)
+    when (claiming.orR) { claimSeen := true.B }
+    val secSrcFrozen = secLocked || claimSeen
 
     ((pending zip gateways) zip claimedDevs.tail) foreach { case ((p, g), c) =>
       g.ready := !p
       when (c || g.valid) { p := !c }
     }
 
-    // When a hart writes a claim/complete register, then
-    // the written device (as long as it is actually enabled for that
-    // hart) is marked complete.
+    // Secure completion checks ownership independently of current IE.
+    // Legacy completion retains the original per-context IE check.
     // This code exploits the fact that, practically, only one claim/complete register
     // can be written at a time. We check for this because if the address map
     // were to change, it may no longer be true.
@@ -360,10 +350,30 @@ class TLPLIC(params: PLICParams, beatBytes: Int)(implicit p: Parameters) extends
     val completer = Wire(Vec(nHarts, Bool()))
     assert((completer.asUInt & (completer.asUInt - 1.U)) === 0.U) // One-Hot
     val completerDev = Wire(UInt(log2Up(nDevices + 1).W))
-    val completedDevs = Mux(completer.reduce(_ || _), UIntToOH(completerDev, nDevices+1), 0.U)
+    val completing = completer.asUInt.orR
+    val completedDevs = Mux(completing, UIntToOH(completerDev, nDevices+1), 0.U)
     (gateways zip completedDevs.asBools.tail) foreach { case (g, c) =>
        g.complete := c
     }
+
+    // Use the same one-hot events as pending and the gateways. Track in both
+    // modes so a mode change cannot reinterpret an outstanding claim.
+    // Source 0 is reserved; its owner stays invalid.
+    val claimContext = if (nHarts == 1) 0.U else OHToUInt(claimer.asUInt)
+    for (id <- 1 to nDevices) {
+      val owner = irqOwner(id)
+      when (claimedDevs(id)) {
+        owner.claimed := true.B
+        owner.context := claimContext
+      }.elsewhen (completedDevs(id)) {
+        owner.claimed := false.B
+      }
+    }
+    // ID 0 is reserved. Pad at the LSB so ID 1 selects secSrc(0).
+    val lookupId = Mux(completerDev <= nDevices.U, completerDev, 0.U)
+    val completeOwner = irqOwner(lookupId)
+    val secSrcById = Cat(secSrc, 0.U(1.W))
+    val completeSec = secSrcById(lookupId)
 
     def thresholdRegDesc(i: Int) =
       RegFieldDesc(
@@ -391,28 +401,22 @@ class TLPLIC(params: PLICParams, beatBytes: Int)(implicit p: Parameters) extends
             assert(Mux(valid, completerDev === data.extract(log2Ceil(nDevices+1)-1, 0), true.B),
                    "completerDev should be consistent for all harts")
             completerDev := data.extract(log2Ceil(nDevices+1)-1, 0)
-            // Complete check (PLIC_S_IRQ §7): data bit31 carries the NS/S flag
-            // supplied by the completer. The write is honored only when it
-            // matches the state latched at claim time (in_service, id, sec).
-            // Legacy (secure routing disabled) keeps the unfiltered behavior.
-            val completeReqSec = data(31)
-            val trackOk = irqTrack(i)(0) &&
-                          irqTrack(i)(15, 2) === completerDev &&
-                          irqTrack(i)(1) === completeReqSec
-            val completeAccept = valid && enableVec0(i)(completerDev) &&
-                                 (!secEnable || trackOk)
+            // Check the full ID below the security flag before accepting a
+            // secure completion. Truncated high bits must not alias an owner.
+            val idOk = data(30, 0) =/= 0.U && data(30, 0) <= nDevices.U
+            val ownerOk = idOk && completeOwner.claimed &&
+                          completeOwner.context === i.U &&
+                          completeSec === data(31)
+            val completeAccept = valid && Mux(secEnable, ownerOk, enableVec0(i)(completerDev))
             completer(i) := completeAccept
-            when (completeAccept) {
-              irqTrack(i) := irqTrack(i) & ~1.U(32.W) // clear in_service
-            }
-            when (valid && !completeAccept && secEnable) {
+            when (valid && secEnable && !ownerOk) {
               secCompleteReject := true.B // empty / replay / id or flag mismatch
             }
             true.B
           },
           Some(RegFieldDesc(s"claim_complete_$i",
-            s"Claim/Complete register for Target $i. Reading this register returns the claimed interrupt number and makes it no longer pending." +
-            s"Writing the interrupt number back completes the interrupt.",
+            s"Claim/Complete register for Target $i. Reading this register returns the claimed interrupt number and makes it no longer pending. " +
+            s"Write the ID in bits 30:0 and the source security flag in bit 31 for secure completion.",
             reset = None,
             wrType = Some(RegFieldWrType.MODIFY),
             rdAction = Some(RegFieldRdAction.MODIFY),
@@ -423,7 +427,7 @@ class TLPLIC(params: PLICParams, beatBytes: Int)(implicit p: Parameters) extends
 
     /* ------------------ Security extension fields (PLIC_S_IRQ) ------------------ */
 
-    // sec_src bitmap, one field per chunk; writes ignored once locked.
+    // sec_src bitmap, one field per chunk; writes ignored once frozen.
     // Chunk b holds secSrc bits [lo, lo+w) <-> sources lo+1 .. lo+w.
     def secSrcField(b: Int): RegField = {
       val lo = secSrcChunks.take(b).map(_.getWidth).sum
@@ -431,11 +435,11 @@ class TLPLIC(params: PLICParams, beatBytes: Int)(implicit p: Parameters) extends
       RegField(w,
         RegReadFn { _ => (true.B, secSrcChunks(b)) },
         RegWriteFn { (valid, data) =>
-          when (valid && !secLocked) { secSrcChunksNext(b) := data }
+          when (valid && !secSrcFrozen) { secSrcChunksNext(b) := data }
           true.B
         },
         Some(RegFieldDesc(s"sec_src_$b",
-          s"Security attribute of interrupt sources ${lo+1}-${lo+w}. 1=secure, 0=non-secure. Read-only after lock.",
+          s"Security attribute of interrupt sources ${lo+1}-${lo+w}. 1=secure, 0=non-secure. Read-only after lock or first nonzero CLAIM.",
           group = Some("sec_src"),
           groupDesc = Some("Security attribute per interrupt source."))))
     }
@@ -444,29 +448,20 @@ class TLPLIC(params: PLICParams, beatBytes: Int)(implicit p: Parameters) extends
     val secSrcRegField = PLICSecConsts.secSrcBase ->
       (RegField(1) +: (0 until secSrcChunks.length).map(secSrcField))
 
-    // sec_ctrl: routing enable is lockable, lock itself is W1T sticky
+    // Reject a mode-changing write as a unit, including its lock bit.
+    // Locking the current mode remains legal with claims in service.
     val secCtrlRegField = PLICSecConsts.secCtrlOffset -> Seq(RegField(2,
       RegReadFn { _ => (true.B, secCtrl) },
       RegWriteFn { (valid, data) =>
-        when (valid) {
-          secCtrlWrValid := true.B
-          secCtrlWrData  := data(1, 0)
+        when (valid && !secLocked && (!hasClaims || data(0) === secEnable)) {
+          secCtrl := data(1, 0)
         }
         true.B
       },
       Some(RegFieldDesc("sec_ctrl",
-        "bit0: enable security routing (0=legacy pass-through). bit1: lock security config (W1T).",
+        "bit0: secure routing. bit1: lock until reset. Mode-changing writes are ignored while claims are outstanding.",
         group = Some("security"),
         groupDesc = Some("Secure interrupt routing control.")))))
-
-    // irq_track read-only debug/observability per context
-    val irqTrackRegFields = Seq.tabulate(nHarts) { i =>
-      PLICSecConsts.irqTrackBase + 8 * i -> Seq(RegField.r(32, irqTrack(i),
-        RegFieldDesc(s"irq_track_$i",
-          s"In-service tracking of context $i: {15:2 irq_id, 1 req_sec, 0 in_service}.",
-          group = Some("security"),
-          volatile = true)))
-    }
 
     // sec_status: sticky error flags, write-1-to-clear.
     // Reads the register (not secStatusNext) to avoid a combinational loop
@@ -484,8 +479,7 @@ class TLPLIC(params: PLICParams, beatBytes: Int)(implicit p: Parameters) extends
         volatile = true))))
 
     node.regmap((priorityRegFields ++ pendingRegFields ++ enableRegFields ++ hartRegFields ++
-      Seq(secSrcRegField, secCtrlRegField) ++
-      irqTrackRegFields :+ secStatusRegField):_*)
+      Seq(secSrcRegField, secCtrlRegField, secStatusRegField)):_*)
 
     if (nDevices >= 2) {
       val claimed = claimer(0) && maxDevs(0) > 0.U
